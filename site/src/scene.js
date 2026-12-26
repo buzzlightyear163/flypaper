@@ -47,6 +47,14 @@ function add(d,k,fresh){const win=d[1]>0,m=new Mesh(pg,new MeshBasicMaterial({ma
  const el=document.createElement('div');el.className='tag';el.innerHTML=`<b class="${win?'w':'l'}">${pct(d[1]/100)}</b><span>${name(d[0])}</span><small>${esc(d[2].length>14?d[2].slice(0,13)+'…':d[2])}</small>`;tags.append(el);
  const it={m,el,off:(Math.abs(d[1]*7.3)%1-.5)*.42,rot:(win?0:Math.PI)+(Math.abs(d[1]*3.7)%1-.5)*.9,s:null,k,land:fresh?0:1};return it}
 
+// until the first trade sticks: a note that says what the strip is, and three flies circling it
+const bt=(()=>{const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');x.translate(128,122);x.scale(1.3,1.3);drawFly(x,{body:'#c98a35',eye:'#d8341c',str:4});return tex(c)})();
+const buzz=[0,1,2].map(i=>{const m=new Mesh(pg,new MeshBasicMaterial({map:bt,transparent:true,depthTest:false,side:DoubleSide}));m.renderOrder=3;m.matrixAutoUpdate=false;scene.add(m);return m});
+const note=document.createElement('div');note.className='tag note';note.innerHTML='<b class="w">Flypaper</b><small>Closed trades stick here.<br>Nothing has stuck yet.</small>';tags.append(note);
+const fly=(i,t)=>{const a=t*(.5+i*.13)+i*2.1,r=1.75+.3*Math.sin(t*.37+i);return[rib.x+Math.cos(a)*rib.w*(M?1.1:r),rib.y0+rib.s0+(H-rib.y0-rib.s0)*(M?.28+i*.22:.2+i*.27)+Math.sin(a*2)*rib.w*.7]};
+function waiting(t){const on=!items.length;note.style.display=on?'':'none';buzz.forEach((m,i)=>{m.visible=on;if(!on)return;const[x,y]=fly(i,t),[u,v]=fly(i,t+.05),r=Math.atan2(u-x,-(v-y)),q=rib.w*.9,c=Math.cos(r),s=-Math.sin(r);m.matrix.set(c*q,-s*q,0,x, s*q,c*q,0,-y, 0,0,1,0, 0,0,0,1)});
+ if(on){const tx=M?rib.x-rib.w-12:rib.x+rib.w+12;note.style.width=M?'':Math.min(250,W-tx-12)+'px';note.style.transform=`translate(${tx}px,${rib.y0+rib.s0-34}px)`+(M?' translateX(-100%)':'')}}
+
 let act=0;
 // the engine's last scored minute, neuron by neuron (int8 rates); it is replayed as a wave from the senses to the output cells
 export async function brainLive(at){if(!at||at===act)return;try{const r=await fetch('/api/brain?t='+encodeURIComponent(at));if(!r.ok)return;const h=new Int8Array(await r.arrayBuffer());if(h.length!==N)return;act=at;
@@ -67,6 +75,6 @@ function frame(t){bm.uniforms.t.value=t+4.2;bm.uniforms.ry.value=.42*Math.sin(t*
   const fx=(1-e)*-260,fy=(1-e)*-120*Math.sin(it.land*7),r=it.rot+(1-e)*5,cr=Math.cos(r),sr=Math.sin(r),q=z*(1+(1-e)*.6),cc=c+(1-c)*(1-e);
   it.m.matrix.set(cr*q*cc,-sr*q*cc,0,X+fx, sr*q,cr*q,0,-Y+fy, 0,0,1,0, 0,0,0,1);it.m.visible=Y<H+80;
   const tx=M?rib.x-rib.w-12:rib.x+rib.w+12;it.el.style.transform=`translate(${tx}px,${Y-12}px)`+(M?' translateX(-100%)':'');it.el.style.opacity=(it.land<1?e:1)*Math.max(0,Math.min(1,(H-Y-34)/40))});
- R.render(scene,cam)}
+ waiting(t);R.render(scene,cam)}
 let t0=null;function loop(n){t0??=n;if(cv.getBoundingClientRect().bottom>0&&!document.hidden)frame((n-t0)/1000);requestAnimationFrame(loop)}
 if(still)frame(2);else requestAnimationFrame(loop);
