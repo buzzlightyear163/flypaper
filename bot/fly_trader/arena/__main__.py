@@ -72,7 +72,7 @@ def main() -> None:
     ths.append(forever("engine", engine, stop))
     stop.wait()
     for t in ths:
-        t.join(60.0)
+        t.join(20.0)
 
 
 if __name__ == "__main__":
