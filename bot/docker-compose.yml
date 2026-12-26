@@ -1,0 +1,44 @@
+# FLYPAPER's bot: one Postgres, one arena. No port is published.
+services:
+  db:
+    image: postgres:17
+    environment: {POSTGRES_USER: fly, POSTGRES_PASSWORD: fly, POSTGRES_DB: fly_trader}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U fly -d fly_trader"], interval: 5s, timeout: 3s, retries: 30}
+    restart: unless-stopped
+  arena:
+    build: .
+    env_file: /etc/flypaper.env          # the keys: written once when the server is created, readable by root only
+    environment:
+      DATABASE_URL: postgresql://fly:fly@db:5432/fly_trader
+      DATA_DIR: /app/data
+      LOG_DIR: /app/logs
+      DEVICE: cpu
+      SOLANA_CLUSTER: mainnet-beta
+      # the wallet trades only a fly that earned it on paper
+      LIVE_ENABLED: "1"
+      LIVE_WITHOUT_HANDOVER: "0"
+      HANDOVER_MIN_TRADES: "20"
+      RESET_ON_START: "0"
+      AUTO_UPDATE: "0"                   # fly-trader's own updater would overwrite this fork
+      RH_ENABLED: "0"
+      ELY_ENABLED: "0"
+      # money: each fly starts with 1 paper SOL; at most 10 % of a wallet in one coin
+      CAPITAL_SOL: "1"
+      FLY_SIZING: flat
+      SOL_MAX_POSITION_FRACTION: "0.10"
+      MAX_POSITION_SOL: "0.05"
+      MIN_POSITION_SOL: "0.02"
+      GAS_RESERVE_SOL: "0.05"
+      KILL_SWITCH_DRAWDOWN: "0.20"
+      KILL_SWITCH_LIQUIDATE: "1"
+      SIGNER_MAX_BUY_SOL: "0.5"
+      SIGNER_DAILY_BUY_SOL: "5"
+      BUYBACK_SHARE: "0.5"
+    volumes: ["./data:/app/data", "./logs:/app/logs"]
+    depends_on: {db: {condition: service_healthy}}
+    stop_grace_period: 90s
+    logging: {driver: json-file, options: {max-size: 20m, max-file: "5"}}
+    restart: unless-stopped
+volumes:
+  pgdata:

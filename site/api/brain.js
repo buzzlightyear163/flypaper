@@ -1,0 +1,2 @@
+import {URL_} from './_db.js';
+export default async(q,s)=>{try{const r=await fetch(`${URL_}/storage/v1/object/public/brain/latest.bin?m=${Math.floor(Date.now()/6e4)}`,{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;s.setHeader('Content-Type','application/octet-stream');s.setHeader('Cache-Control','public, s-maxage=30, stale-while-revalidate=60');s.status(200).send(Buffer.from(await r.arrayBuffer()))}catch{s.setHeader('Cache-Control','no-store');s.status(404).end()}};

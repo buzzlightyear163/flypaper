@@ -1,0 +1,452 @@
+"""The training pipeline — the ``train`` slow-loop scheduler. Every ``INTERVAL_DAYS`` (default 14 days), or at once when
+the operator asks, each enabled chain is refreshed independently in an isolated low-priority background OS process
+(``subprocess.Popen`` with ``nice``) so training never shares the trading engine's GIL, never stalls live orders, and
+never halts trading:
+
+1. **Per-chain selector refresh (slow loop, every 14 days — including after handover):**
+   Runs ``python -m fly_trader train-selector --chain <c>`` in a background child process. Keeping the selector rolling
+   forward even after handover ensures the 14-day seat review always races the plastic fly against a fresh selector, not
+   a frozen stale one. A new selector replaces the incumbent only if it passes its walk-forward + blind-holdout gates
+   and beats/matches the deployed model (``versus_deployed``).
+2. **Event-driven FlyNet re-bootstrap (never on a routine schedule):**
+   Runs ``python -m fly_trader train-fly-selector --chain <c>`` in a background child process ONLY when:
+   - no current fly bootstrap exists for ``chain``, OR
+   - ``fly_requested`` (operator or governance automatic re-bootstrap), OR
+   - the newly deployed selector changed strategy family / hold horizon / feature groups / dump veto compared to the
+     current fly's teacher, OR
+   - the 14-day seat review returned the seat to the selector since the fly was bootstrapped.
+   Routine refreshes never wipe a healthy fly's learned KC→MBON weights.
+
+A run starts only when the feature build is complete (every day aggregated and built with the current definitions);
+otherwise it waits and checks again every hour. State for the console: ``ui_settings['training_pipeline']``.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import psycopg
+
+from .. import config
+from ..db.apilog import record_event
+from ..db.connection import connect, transaction
+from ..logging_setup import setup
+
+log = logging.getLogger(__name__)
+INTERVAL_DAYS = config.TRAIN_INTERVAL_DAYS
+RETRY_S = 3600
+KEY = "training_pipeline"
+TRAIN_LOCK_KEY = 0x666C795F7472616E  # "fly_tran": one training pipeline worker per database
+MIN_TRAINING_CGROUP_BYTES = 60 * 1024 ** 3  # train-selector peaks ~52 GB (train/decisions.py); refuse inside tight live-service cgroups
+SUBPROCESS = True            # isolate slow-loop training in a nice'd child OS process (no GIL/memory contention with live runner)
+
+
+class NotReady(RuntimeError):
+    pass
+
+
+def state() -> dict:
+    with transaction() as conn:
+        r = conn.execute("SELECT value FROM ui_settings WHERE key = %s", (KEY,)).fetchone()
+    v = r["value"] if r else {}
+    return v if isinstance(v, dict) else json.loads(v or "{}")
+
+
+def _save(**kv) -> dict:
+    v = {**state(), **kv}
+    with transaction() as conn:
+        conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                     (KEY, json.dumps(v, default=str)))
+    return v
+
+
+def request_run(fly: bool = False, reason: str | None = None) -> None:
+    """Run as soon as the worker sees it (the console's Retrain now); ``fly`` also re-bootstraps each chain's fly."""
+    kv = {"run_requested": True, "retry_after": None}
+    if fly:
+        kv.update(fly_requested=True, fly_reason=reason or "requested")
+    _save(**kv)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def due(st: dict, now: datetime | None = None, handed_over: bool = False) -> bool:
+    """Every ``INTERVAL_DAYS`` (default 14 d) or on request — including when ``handed_over=True`` so the per-chain
+    selector continues refreshing in the background and the 14-day seat review always races against a current selector."""
+    now = now or _now()
+    if st.get("retry_after") and now < datetime.fromisoformat(st["retry_after"]):
+        return False
+    last = st.get("last_run_at")
+    return bool(st.get("run_requested")) or last is None or now >= datetime.fromisoformat(last) + timedelta(days=INTERVAL_DAYS)
+
+
+def _handed_over() -> bool:
+    from .. import markets
+    from ..agent import handover
+    with transaction() as conn:
+        return all(handover.state(conn, m.chain) is not None for m in markets.enabled())
+
+
+def _parse_note(note) -> dict:
+    if isinstance(note, dict):
+        return note
+    if isinstance(note, str) and note.startswith("{"):
+        try:
+            return json.loads(note)
+        except Exception:
+            return {}
+    return {}
+
+
+def _latest_selector_snap(chain: str) -> dict | None:
+    from . import selector
+    with transaction() as conn:
+        rows = conn.execute("SELECT id, ts, path, note FROM brain_snapshots WHERE kind = 'selector' ORDER BY id DESC LIMIT 30").fetchall()
+    for r in rows:
+        meta = _parse_note(r["note"])
+        if selector.is_current(meta, chain=chain):
+            return {"id": int(r["id"]), "ts": r["ts"], "path": r["path"], "meta": meta, "deployable": selector.is_deployable(meta, chain=chain)}
+    return None
+
+
+def _current_fly(chain: str | None = None) -> dict | None:
+    from . import fly_selector
+    with transaction() as conn:
+        return fly_selector.latest_current(conn, chain=chain)
+
+
+def _snapshot_meta(snapshot_id: int | None) -> dict | None:
+    if not snapshot_id:
+        return None
+    with transaction() as conn:
+        r = conn.execute("SELECT note FROM brain_snapshots WHERE id = %s", (int(snapshot_id),)).fetchone()
+    return _parse_note(r["note"]) if r else None
+
+
+def _seat_review(chain: str) -> dict | None:
+    from ..agent import handover
+    with transaction() as conn:
+        return handover.last_review(conn, chain)
+
+
+def _strategy_signature(meta: dict | None) -> tuple | None:
+    """Canonical signature of a selector's strategy family, holds, feature groups, and dump veto.
+    None when the snapshot lacks strategy-stack metadata (legacy snapshots)."""
+    if not isinstance(meta, dict):
+        return None
+    strats = meta.get("strategies")
+    if not isinstance(strats, dict) or not strats:
+        return None
+    top_groups = tuple(sorted(str(g) for g in (meta.get("groups") or ())))
+    s_sig = tuple(sorted((str(k), int((v or {}).get("hold_min") or 0),
+                          tuple(sorted(str(g) for g in (v["groups"] if isinstance(v, dict) and "groups" in v else top_groups))))
+                         for k, v in strats.items()))
+    veto = bool(meta.get("dump_veto") or any(c.get("name") == "dump veto" and c.get("passed") for c in (meta.get("components") or ())))
+    return (s_sig, top_groups, veto)
+
+
+def _fly_rebootstrap_reason(chain: str, st: dict, sel_snap: dict | None, fly_snap: dict | None) -> str | None:
+    """Event-driven FlyNet re-bootstrap policy for ``chain`` (None: keep existing plastic fly untouched)."""
+    if st.get("fly_requested"):
+        return str(st.get("fly_reason") or "operator requested")
+    if fly_snap is None:
+        return "no current fly bootstrap"
+    if sel_snap and sel_snap.get("deployable"):
+        new_sig = _strategy_signature(sel_snap.get("meta"))
+        fly_meta = fly_snap.get("meta") if isinstance(fly_snap, dict) else None
+        teacher_id = (fly_meta or {}).get("teacher_snapshot") if isinstance(fly_meta, dict) else None
+        old_sig = _strategy_signature(_snapshot_meta(teacher_id)) if teacher_id else None
+        if new_sig is not None and old_sig is not None and new_sig != old_sig:
+            return "selector strategy/features changed"
+    rev = _seat_review(chain)
+    if rev and rev.get("changed") and rev.get("lead") == "selector":
+        fly_ts = fly_snap.get("ts") if isinstance(fly_snap, dict) else None
+        rev_at = rev.get("at")
+        try:
+            fly_epoch = fly_ts.timestamp() if isinstance(fly_ts, datetime) else (datetime.fromisoformat(str(fly_ts)).timestamp() if fly_ts else 0.0)
+            if rev_at is not None and float(rev_at) > fly_epoch:
+                return "selector won seat review"
+        except Exception:
+            pass
+    return None
+
+
+def _external_training_pids(chain: str) -> list[int]:
+    """Return PIDs of any external CLI ``train-selector`` / ``train-fly-selector`` process already running for ``chain``."""
+    import psutil
+    me = os.getpid()
+    found: list[int] = []
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            pid = int(p.info["pid"])
+            if pid == me:
+                continue
+            cmd = p.info.get("cmdline") or []
+            if not any(t in ("train-selector", "train-fly-selector") for t in cmd):
+                continue
+            # Match explicit --chain <chain>, or bare train-selector (which trains all enabled chains)
+            if "--chain" in cmd:
+                idx = cmd.index("--chain")
+                if idx + 1 < len(cmd) and cmd[idx + 1] != chain:
+                    continue
+            found.append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
+            continue
+    return found
+
+
+def _cgroup_memory_max_bytes() -> int | None:
+    """Finite memory.max (bytes) of this process's cgroup v2, or None if unlimited/unavailable."""
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return None
+    rel = None
+    for line in cg_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel = parts[2].strip().lstrip("/")
+            break
+    if rel is not None:
+        p = Path("/sys/fs/cgroup") / rel / "memory.max"
+        try:
+            raw = p.read_text().strip()
+            return None if raw == "max" else int(raw)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def check_training_cgroup(step: str) -> None:
+    """Refuse to run heavy selector/fly training inside a tight cgroup shared with live trading."""
+    if config.env_bool("TRAIN_ALLOW_TIGHT_CGROUP", False):
+        return
+    limit = _cgroup_memory_max_bytes()
+    if limit is not None and limit < MIN_TRAINING_CGROUP_BYTES:
+        raise RuntimeError(
+            f"refusing to run {step} inside cgroup with memory.max={limit / 1024 ** 3:.1f} GiB "
+            f"(< {MIN_TRAINING_CGROUP_BYTES / 1024 ** 3:.0f} GiB); run it in fly-trader-train.service "
+            f"(fly-trader train-worker) or disable autostart on the in-console train worker"
+        )
+
+
+def acquire_train_lock():
+    """Session advisory lock on a dedicated autocommit connection so console + systemd never double-train."""
+    conn = connect(autocommit=True)
+    try:
+        ok = conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (TRAIN_LOCK_KEY,)).fetchone()["ok"]
+    except Exception:
+        conn.close()
+        raise
+    if not ok:
+        conn.close()
+        raise RuntimeError("another training pipeline worker holds the train lock; refusing to start a second one")
+    return conn
+
+
+def _spawn_child(cmd: list[str], stop_event: threading.Event | None, *, chain: str, step: str) -> int:
+    """Run one slow-loop training step in an isolated nice'd child process so live trading never contends on the GIL."""
+    if any(t in ("train-selector", "train-fly-selector") for t in cmd):
+        check_training_cgroup(f"{chain} {step}")
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = config.LOG_DIR / f"train_slow_{chain}.log"
+    nice_val = int(config.TRAIN_SUBPROCESS_NICE)
+
+    def _lower_priority() -> None:
+        try:
+            os.nice(nice_val)
+        except OSError:
+            pass
+
+    with open(log_path, "ab") as logf:
+        proc = subprocess.Popen(cmd, cwd=str(config.REPO_ROOT), stdout=logf, stderr=subprocess.STDOUT, preexec_fn=_lower_priority)
+        _save(child_pid=proc.pid, active_chain=chain, stage=f"training {chain} {step} (pid {proc.pid})")
+        log.info("[%s] slow-loop %s started in background subprocess pid=%d (nice +%d, log=%s)", chain, step, proc.pid, nice_val, log_path.name)
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    return int(rc)
+                if stop_event is not None and stop_event.is_set():
+                    log.info("[%s] stopping slow-loop %s subprocess pid=%d", chain, step, proc.pid)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                    return -15
+                if stop_event is not None:
+                    stop_event.wait(2.0)
+                else:
+                    threading.Event().wait(2.0)
+        finally:
+            _save(child_pid=None, active_chain=None)
+
+
+def _exec_selector(chain: str, stop_event: threading.Event | None, *, isolated: bool = True) -> dict:
+    if isolated:
+        rc = _spawn_child([sys.executable, "-m", "fly_trader", "train-selector", "--chain", chain], stop_event, chain=chain, step="selector")
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True}
+        if rc != 0:
+            raise RuntimeError(f"train-selector --chain {chain} exited with status {rc} (see logs/train_slow_{chain}.log)")
+        snap = _latest_selector_snap(chain)
+        return {"snapshot_id": snap["id"] if snap else None, "deployable": bool(snap and snap["deployable"]), "meta": snap["meta"] if snap else None}
+    from . import selector
+    wf = selector.main(stop_event=stop_event, chain=chain)
+    return {"snapshot_id": wf.get("snapshot_id"), "deployable": bool(wf.get("deployable")), "meta": wf.get("meta")}
+
+
+def _exec_fly(chain: str, stop_event: threading.Event | None, *, isolated: bool = True) -> dict:
+    if isolated:
+        rc = _spawn_child([sys.executable, "-m", "fly_trader", "train-fly-selector", "--chain", chain], stop_event, chain=chain, step="fly bootstrap")
+        if stop_event is not None and stop_event.is_set():
+            return {"stopped": True}
+        if rc != 0:
+            raise RuntimeError(f"train-fly-selector --chain {chain} exited with status {rc} (see logs/train_slow_{chain}.log)")
+        snap = _current_fly(chain)
+        return {"snapshot_id": snap["id"] if snap else None, "meta": snap.get("meta") if isinstance(snap, dict) else None}
+    from . import fly_selector
+    boot = fly_selector.main(stop_event=stop_event, chain=chain)
+    return {"snapshot_id": boot.get("snapshot_id"), "meta": boot.get("meta")}
+
+
+def _safe_current_fly(chain: str) -> dict | None:
+    try:
+        return _current_fly(chain)
+    except TypeError:
+        return _current_fly()
+
+
+def run(stop_event: threading.Event | None = None, *, isolated: bool | None = None) -> dict:
+    """Execute one per-chain slow-loop refresh across all enabled chains.
+
+    Each chain runs in its own isolated low-priority background subprocess (when ``isolated`` is True, the default)
+    so live trading, streams, and the console never pause or contend for the GIL.
+    """
+    from .. import markets
+    from . import mature
+    use_sub = SUBPROCESS if isolated is None else bool(isolated)
+    ok, why = mature.build_complete()
+    if not ok:
+        raise NotReady(why)
+    st = state()
+    chains = [m.chain for m in markets.enabled()]
+    if use_sub:
+        busy = {c: pids for c in chains if (pids := _external_training_pids(c))}
+        if busy:
+            detail = ", ".join(f"{c} (pid {pids[0]})" for c, pids in busy.items())
+            raise NotReady(f"external training already running: {detail}")
+    _save(stage="training the selector", started_at=_now().isoformat(), run_requested=False, retry_after=None, last_error=None, waiting=None)
+
+    sel_by_chain: dict[str, int | None] = dict(st.get("selector_by_chain") or {})
+    fly_by_chain: dict[str, int | None] = dict(st.get("fly_by_chain") or {})
+    rebootstrap_reasons: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    sol_sel_id = st.get("selector_snapshot")
+    sol_sel_dep = st.get("selector_deployable")
+    fly_snapshot = st.get("fly_snapshot")
+
+    for c in chains:
+        if stop_event is not None and stop_event.is_set():
+            return _save(stage="stopped", child_pid=None, active_chain=None)
+        try:
+            _save(stage=f"training {c} selector", active_chain=c)
+            wf = _exec_selector(c, stop_event, isolated=use_sub)
+            if stop_event is not None and stop_event.is_set() or wf.get("stopped"):
+                return _save(stage="stopped", child_pid=None, active_chain=None)
+            sel_by_chain[c] = wf.get("snapshot_id")
+            if c == "sol" or len(chains) == 1:
+                sol_sel_id, sol_sel_dep = wf.get("snapshot_id"), wf.get("deployable")
+            _save(selector_snapshot=sol_sel_id, selector_deployable=sol_sel_dep, selector_by_chain=sel_by_chain)
+
+            sel_snap = {"id": wf.get("snapshot_id"), "deployable": wf.get("deployable"), "meta": wf.get("meta")} if wf.get("snapshot_id") else _latest_selector_snap(c)
+            cur_fly = _safe_current_fly(c)
+            why_fly = _fly_rebootstrap_reason(c, st, sel_snap, cur_fly)
+            if why_fly:
+                rebootstrap_reasons[c] = why_fly
+                _save(stage=f"bootstrapping {c} fly ({why_fly})", active_chain=c)
+                try:
+                    boot = _exec_fly(c, stop_event, isolated=use_sub)
+                    if stop_event is not None and stop_event.is_set() or boot.get("stopped"):
+                        return _save(stage="stopped", child_pid=None, active_chain=None)
+                    fly_by_chain[c] = boot.get("snapshot_id")
+                    if c == "sol" or len(chains) == 1:
+                        fly_snapshot = boot.get("snapshot_id")
+                except (RuntimeError, ValueError) as e:
+                    if c == "sol" and len(chains) == 1:
+                        raise
+                    log.warning("[%s] fly bootstrap skipped: %s", c, e)
+                    record_event("warning", "pipeline", f"[{c}] fly bootstrap skipped: {e}", {"chain": c, "reason": str(e)})
+        except Exception as e:
+            errors[c] = f"{type(e).__name__}: {e}"[:240]
+            log.exception("[%s] slow-loop refresh failed", c)
+            record_event("error", "pipeline", f"[{c}] slow-loop refresh failed: {type(e).__name__}: {e}", {"chain": c})
+            if len(chains) == 1:
+                raise
+
+    if errors and len(errors) == len(chains):
+        raise RuntimeError("; ".join(f"{c}: {msg}" for c, msg in errors.items()))
+
+    now = _now()
+    out = _save(stage="done", last_run_at=now.isoformat(), next_run_at=(now + timedelta(days=INTERVAL_DAYS)).isoformat(),
+                selector_snapshot=sol_sel_id, selector_deployable=sol_sel_dep, selector_by_chain=sel_by_chain,
+                fly_snapshot=fly_snapshot, fly_by_chain=fly_by_chain, fly_rebootstrap_reasons=rebootstrap_reasons,
+                fly_requested=False, fly_reason=None, child_pid=None, active_chain=None,
+                last_error="; ".join(f"{c}: {m}" for c, m in errors.items()) if errors else None)
+    record_event("info", "pipeline", "training pipeline finished",
+                 {k: out.get(k) for k in ("selector_snapshot", "selector_deployable", "selector_by_chain", "fly_snapshot", "fly_by_chain", "fly_rebootstrap_reasons")})
+    return out
+
+
+def main(stop_event: threading.Event | None = None) -> None:
+    setup("train")
+    try:
+        lock_conn = acquire_train_lock()
+    except RuntimeError as e:
+        log.error("%s", e)
+        record_event("error", "pipeline", str(e))
+        raise
+    try:
+        _main_loop(stop_event)
+    finally:
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+
+
+def _main_loop(stop_event: threading.Event | None = None) -> None:
+    record_event("info", "pipeline", "training pipeline worker started", {"interval_days": INTERVAL_DAYS, "subprocess": SUBPROCESS, "nice": config.TRAIN_SUBPROCESS_NICE})
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            is_due = due(state(), handed_over=_handed_over())
+        except psycopg.OperationalError as e:
+            log.warning("training pipeline transient database error checking schedule (%s: %s); retrying in 30s", type(e).__name__, e)
+            (stop_event or threading.Event()).wait(30.0)
+            continue
+        if is_due:
+            try:
+                run(stop_event)
+            except NotReady as e:
+                log.info("training waits for data: %s", e)
+                _save(stage="waiting for data", waiting=str(e), retry_after=(_now() + timedelta(seconds=RETRY_S)).isoformat())
+            except psycopg.OperationalError as e:
+                log.warning("training pipeline transient database error (%s: %s); retrying in 30s", type(e).__name__, e)
+            except Exception as e:
+                log.exception("training pipeline failed")
+                record_event("error", "pipeline", f"training pipeline failed: {type(e).__name__}: {e}")
+                _save(stage="failed", last_error=f"{type(e).__name__}: {e}"[:300], retry_after=(_now() + timedelta(seconds=RETRY_S)).isoformat())
+        if stop_event is not None:
+            stop_event.wait(30.0)
+        else:
+            threading.Event().wait(30.0)

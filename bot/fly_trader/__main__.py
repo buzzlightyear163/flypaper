@@ -1,0 +1,788 @@
+"""fly-trader command line. Every command is a thin wrapper over library functions that the
+operator console also calls. Always run as ``.venv/bin/python -m fly_trader <command>``."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+
+def _cmd_init_db(args):
+    from .db import schema
+    from .db.connection import database_name
+    created = schema.ensure_database()
+    version = schema.apply_schema()
+    tables = schema.table_names()
+    print(f"database={database_name()} created={created} schema_version={version} tables={len(tables)}")
+    for t in tables:
+        print(f"  {t}")
+
+
+def _cmd_wallet(args):
+    from .chain import keys
+    if args.action == "new":
+        print(keys.create_wallet())
+    else:
+        print(keys.show_wallet())
+
+
+def _cmd_discover(args):
+    from .ingest import discovery
+    if args.once:
+        discovery.run_once()
+    else:
+        discovery.run_forever()
+
+
+def _cmd_build_connectome(args):
+    from .brain import connectome_build
+    connectome_build.main(annotations=args.annotations)
+
+
+def _cmd_run(args):
+    from .agent import runner
+    runner.main()
+
+
+def _cmd_swap_smoke(args):
+    from .execution import broker_live
+    broker_live.swap_smoke(args.sol)
+
+
+def _cmd_status(args):
+    from .db import queries
+    queries.print_status()
+
+
+def _cmd_reset_circuit(args):
+    from .agent import rails
+    rails.reset_circuit(kill=args.kill)
+
+
+def _cmd_pause(args):
+    from .agent import rails
+    rails.set_entries_paused(True)
+
+
+def _cmd_resume(args):
+    from .agent import rails
+    rails.set_entries_paused(False)
+
+
+def _cmd_reset_training(args):
+    from .ops.reset import reset_training_state
+    import json
+    print(json.dumps(reset_training_state(reason="cli", archive=not args.no_archive), indent=1))
+
+
+def _cmd_reset_paper(args):
+    """Zero the paper race books' stats (ops/reset.reset_paper_books), refused while a trading engine holds its lock."""
+    from .db.queries import q1
+    from .agent.runner import RUNNER_LOCK_KEY
+    held = q1("SELECT 1 AS held FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND classid = %s::oid AND objid = %s::oid "
+              "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())", (RUNNER_LOCK_KEY >> 32, RUNNER_LOCK_KEY & 0xFFFFFFFF))
+    if held:
+        raise SystemExit("the trading engine is running: stop the console (or the runner) first")
+    from .ops.reset import reset_paper_books
+    chains = [c.strip() for c in args.chain.split(",") if c.strip()]
+    print(json.dumps(reset_paper_books(chains, reason=args.reason), indent=1, default=str))
+
+
+def _cmd_ui(args):
+    from .ops.supervisor import run_console
+    run_console(port=args.port, host=args.host, observe=args.observe)
+
+
+def _cmd_verify_fills(args):
+    from .execution import ledger
+    ledger.verify_fills()
+
+
+def _cmd_close_atas(args):
+    from .db.connection import transaction
+    from .execution import broker_live, ledger
+    with transaction() as conn:                          # a held token's account is never empty, but its buy may be landing
+        held = {p["mint"] for p in ledger.open_positions(conn, "live")}
+    r = broker_live.close_empty_atas(skip_mints=held)
+    print(f"closed {r['closed']} of {r['candidates']} empty token accounts, {r['credited']:+.9f} SOL booked; failed {len(r['failed'])}")
+
+
+def _cmd_replay_pull(args):
+    from .ingest import replay_pull
+    replay_pull.main()
+
+
+def _cmd_pumpstream(args):
+    from .ingest import pumpstream
+    pumpstream.main()
+
+
+def _cmd_relay_check(args):
+    import json
+    from .ingest import relay_feed
+    print(json.dumps(relay_feed.check(args.seconds), indent=1))
+
+
+def _cmd_rpc_coherency_check(args):
+    from . import config
+    from .chain import rpc_check
+    wallet = args.wallet or rpc_check.default_wallet()
+    target = args.rpc_url or (config.solana_http_url() if hasattr(config, "solana_http_url") else config.helius_http_url())
+    out = rpc_check.check_coherency(target, wallet, ref_url=args.ref_url, max_slot_lag=args.max_slot_lag)
+    print(json.dumps(out, indent=1))
+    return 0 if out["ok"] else 1
+
+
+def _cmd_build_corpus_features(args):
+    from .train import corpus_features
+    corpus_features.main()
+
+
+def _cmd_matched_pair(args):
+    from .train import matched_pair
+    out = matched_pair.cli(args)
+    print(json.dumps(out, default=str, indent=1))
+    return 1 if out.get("stopped") else 0
+
+
+def _cmd_rh_build_corpus(args):
+    from .logging_setup import setup
+    from .rh import corpus
+    setup("rh_corpus")
+    print(f"rh corpus: {corpus.run_locked(max_days=args.days)}")
+
+
+def _cmd_rh_v4_backfill(args):
+    from .rh import v4_universe
+    out = v4_universe.backfill_main(keys=not args.no_keys, history=not args.no_history)
+    print(f"rh v4 backfill: {out.get('keys', 0)} pool keys imported; history of {out.get('pools', 0)} live pools in {out.get('steps', 0)} steps; "
+          f"{out.get('outcomes', 0)} first-hour outcomes")
+
+
+def _cmd_rh_v4_facts(args):
+    from .logging_setup import setup
+    from .rh import v4_facts
+    setup("rh_v4_facts")
+    print(f"rh v4 facts: {v4_facts.run_locked(limit=args.limit)}")
+
+
+def _cmd_refetch_archive(args):
+    from .ingest import replay_pull
+    out = replay_pull.refetch_main()
+    print(f"archive refetch: {out['done']} of {out['planned']} hours rewritten, {out['failed']} failed")
+
+
+def _cmd_refetch_pool_ids(args):
+    from .ingest import replay_pull
+    print(f"{replay_pull.refetch_missing_pool_id()} archive hours marked for re-download (run the replay worker or fly-trader replay-pull)")
+
+
+def _cmd_fit_wallet_skill(args):
+    from .logging_setup import setup
+    from .train import wallet_skill
+    setup("train")
+    out = wallet_skill.fit(days=args.days)
+    print(json.dumps({k: out.get(k) for k in ("h", "L", "selection", "evaluation", "baseline", "beats_baseline", "candidates", "stopped")}, indent=1, default=str))
+
+
+def _cmd_train_selector(args):
+    from .logging_setup import setup
+    from .train import selector
+    setup("train")
+    selector.main(days=args.days, chain=getattr(args, "chain", None))
+
+
+def _use_device(args) -> None:
+    """--device overrides DEVICE from the environment for this command (brain/device.py resolves it)."""
+    if getattr(args, "device", None):
+        from . import config
+        from .brain import device
+        config.DEVICE = args.device; device.reset()
+
+
+def _cmd_train_fly_selector(args):
+    from .logging_setup import setup
+    from .train import fly_selector
+    setup("train"); _use_device(args)
+    fly_selector.main(days=args.days, epochs=args.epochs, chain=getattr(args, "chain", None))
+
+
+def _cmd_fly_replay(args):
+    from .logging_setup import setup
+    from .train import fly_replay
+    setup("train"); _use_device(args)
+    out = fly_replay.main(days=args.days, start_day=args.start_day,
+                          only_chains=tuple(args.chains.split(",")) if args.chains else None,
+                          chain=getattr(args, "chain", None))
+    print(json.dumps({k: out.get(k) for k in ("chain", "S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen", "chains")}, indent=1, default=str))
+
+
+def _cmd_selector_eval(args):
+    from .train import selector_eval
+    selector_eval.main(chain=getattr(args, "chain", "sol") or "sol")
+
+
+def _cmd_build_mature(args):
+    from .train import mature
+    return mature.main(meta=args.meta)
+
+
+def _cmd_build_corpus_meta(args):
+    from .train import corpus_meta
+    corpus_meta.main()
+
+
+def _cmd_assemble_replay(args):
+    from .train import replay_assemble
+    replay_assemble.main()
+
+
+def _cmd_backtest_corpus(args):
+    from .train import corpus_backtest
+    argv = ["--fees", args.fees]
+    if args.max_tokens: argv += ["--max-tokens", str(args.max_tokens)]
+    if args.days: argv += ["--days", str(args.days)]
+    if args.only: argv += ["--only", args.only]
+    argv += ["--universe", args.universe]
+    corpus_backtest.main(argv)
+
+
+def _cmd_worker(args):
+    from .ops import procs
+    procs.worker_cli(args.action, args.name)
+
+
+def _cmd_kalshi_history(args):
+    from .kalshi import history
+    history.main()
+
+
+def _cmd_kalshi_build(args):
+    from .kalshi import mature
+    mature.main()
+
+
+def _cmd_kalshi_train_selector(args):
+    from .kalshi import selector
+    from .logging_setup import setup
+    setup("kalshi_train")
+    out = selector.main(days=args.days, holdout_days=args.holdout_days)
+    print(json.dumps({k: out.get(k) for k in ("snapshot_id", "deployable", "deploy_reason")}, indent=1, default=str))
+
+
+def _cmd_kalshi_train_fly(args):
+    from .kalshi import fly
+    from .logging_setup import setup
+    setup("kalshi_train"); _use_device(args)
+    out = fly.main(days=args.days, epochs=args.epochs)
+    print(json.dumps({k: out.get(k) for k in ("snapshot_id", "S", "lines", "calibration", "diagnostics", "gates_ok", "gate_failures", "teacher")}, indent=1, default=str))
+
+
+def _cmd_kalshi_fly_replay(args):
+    from .kalshi import fly_replay
+    from .logging_setup import setup
+    setup("kalshi_train"); _use_device(args)
+    out = fly_replay.main(days=args.days, start_day=args.start_day)
+    print(json.dumps({k: out.get(k) for k in ("S", "passed", "reason", "alpha", "half_life_days", "evaluation", "random", "frozen", "plastic_beats_frozen", "fallback_to_frozen")}, indent=1, default=str))
+
+
+def _cmd_kalshi_train(args):
+    from .kalshi import pipeline
+    pipeline.main()
+
+
+def _cmd_kalshi_stream(args):
+    from .kalshi import stream
+    stream.main()
+
+
+def _cmd_kalshi_run(args):
+    from .kalshi import engine
+    engine.main()
+
+
+def _cmd_kalshi_subaccount(args):
+    from .kalshi import client
+    if args.action == "create":
+        print(f"subaccount {client.subaccount_create()} created and written to .env")
+    else:
+        print(json.dumps(client.rest().subaccount_balances(), indent=1, default=str))
+
+
+def _cmd_kalshi_fund(args):
+    from .kalshi import client
+    print(json.dumps(client.fund(args.usd), indent=1, default=str))
+
+
+def _cmd_rh_backfill(args):
+    from .rh import stream
+    stream.main()
+
+
+def _cmd_rh_status(args):
+    from .rh import stream
+    print(json.dumps(stream.status(), indent=1, default=str))
+
+
+def _cmd_rh_probe(args):
+    from .rh import probe
+    print(json.dumps(probe.run(sample=args.sample), indent=1, default=str))
+
+
+def _cmd_rh_wallet(args):
+    from .rh import smoke
+    if args.action == "new":
+        print(f"RH bot wallet {smoke.new_key()} written to .env (RH_BOT_PRIVATE_KEY, RH_BOT_ADDRESS). Fund it with ETH on Robinhood Chain.")
+    else:
+        from . import config
+        from .rh.rpc import RhRpc
+        addr = (config.RH_BOT_ADDRESS or "").lower()
+        print(json.dumps({"address": addr or None, "eth": RhRpc().get_balance(addr) / 1e18 if addr else None,
+                          "live_prerequisites_missing": config.rh_live_prerequisites_missing()}, indent=1))
+
+
+def _cmd_rh_smoke(args):
+    if not args.yes:
+        raise SystemExit("rh-smoke sends real Robinhood Chain transactions: pass --yes")
+    from .rh import smoke
+    print(json.dumps(smoke.run(args.size, args.cap), indent=1, default=str))
+
+
+def _cmd_ely_stream(args):
+    from . import ely
+    ely.run_stream()
+
+
+def _cmd_ely_status(args):
+    from . import ely
+    print(json.dumps(ely.stream_status(), indent=1, default=str))
+
+
+def _cmd_ely_build_corpus(args):
+    from .logging_setup import setup
+    from . import ely
+    setup("ely_corpus")
+    print(f"ely corpus: {ely.build_corpus_locked(max_days=args.days)}")
+
+
+def _cmd_ely_v4_backfill(args):
+    from . import ely
+    out = ely.v4_backfill(keys=not args.no_keys, history=not args.no_history)
+    print(f"ely v4 backfill: {out.get('keys', 0)} pool keys imported; history of {out.get('pools', 0)} live pools in {out.get('steps', 0)} steps; "
+          f"{out.get('outcomes', 0)} first-hour outcomes")
+
+
+def _cmd_ely_v4_facts(args):
+    from .logging_setup import setup
+    from . import ely
+    setup("ely_v4_facts")
+    print(f"ely v4 facts: {ely.v4_facts_locked(limit=args.limit)}")
+
+
+def _cmd_ely_wallet(args):
+    from . import config, ely
+    from .evm import rpc, smoke
+    if args.action == "new":
+        print(f"Elysium bot wallet {smoke.new_key(ely.ELY_SPEC)} written to .env (ELY_BOT_PRIVATE_KEY, ELY_BOT_ADDRESS). Fund it with HYPE on Elysium.")
+    else:
+        addr = (config.ELY_BOT_ADDRESS or "").lower()
+        print(json.dumps({"address": addr or None, "hype": rpc.EvmChainRpc(ely.ELY_SPEC).get_balance(addr) / 1e18 if addr else None,
+                          "live_prerequisites_missing": config.ely_live_prerequisites_missing()}, indent=1))
+
+
+def _cmd_ely_swap_smoke(args):
+    if not args.yes:
+        raise SystemExit("ely-swap-smoke sends real Elysium transactions: pass --yes")
+    from . import ely
+    from .evm import smoke
+    print(json.dumps(smoke.run(ely.ELY_SPEC, args.size, args.cap), indent=1, default=str))
+
+
+def _cmd_ely_withdraw(args):
+    if not args.yes:
+        raise SystemExit("ely-withdraw sends real HYPE on Elysium: pass --yes")
+    from . import ely
+    print(json.dumps(ely.withdraw_hype(args.amount, args.to), indent=1, default=str))
+
+
+def _cmd_kalshi_status(args):
+    from .kalshi import client
+    print(json.dumps(client.status(), indent=1, default=str))
+
+
+def _cmd_kalshi_pause(args):
+    from .agent import rails
+    rails.set_entries_paused(True, rails.KALSHI_CIRCUIT)
+
+
+def _cmd_kalshi_resume(args):
+    from .agent import rails
+    rails.set_entries_paused(False, rails.KALSHI_CIRCUIT)
+
+
+def _cmd_kalshi_reset_circuit(args):
+    from .agent import rails
+    rails.reset_circuit(kill=args.kill, circuit_id=rails.KALSHI_CIRCUIT)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="fly-trader")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("init-db").set_defaults(fn=_cmd_init_db)
+    w = sub.add_parser("wallet"); w.add_argument("action", choices=["new", "show"]); w.set_defaults(fn=_cmd_wallet)
+    d = sub.add_parser("discover"); d.add_argument("--once", action="store_true"); d.set_defaults(fn=_cmd_discover)
+    sub.add_parser("replay-pull").set_defaults(fn=_cmd_replay_pull)
+    sub.add_parser("refetch-pool-ids", help="mark archive hours without pool_id for re-download").set_defaults(fn=_cmd_refetch_pool_ids)
+    fw = sub.add_parser("fit-wallet-skill", help="fit the wallet-skill tables' hold and lookback by the selector's objective (one-off, many hours, resumable)")
+    fw.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)"); fw.set_defaults(fn=_cmd_fit_wallet_skill)
+    sub.add_parser("pumpstream").set_defaults(fn=_cmd_pumpstream)
+    rc = sub.add_parser("relay-check", help="connect to the stream relay (STREAM_RELAY_URL) for a while and report what arrives; switches nothing")
+    rc.add_argument("--seconds", type=float, default=30.0); rc.set_defaults(fn=_cmd_relay_check)
+    sub.add_parser("build-corpus-features").set_defaults(fn=_cmd_build_corpus_features)
+    sub.add_parser("assemble-replay").set_defaults(fn=_cmd_assemble_replay)
+    sub.add_parser("build-corpus-meta").set_defaults(fn=_cmd_build_corpus_meta)
+    p_bm = sub.add_parser("build-mature", help="one corpus build round (the console's replay worker runs it as a child process)")
+    p_bm.add_argument("--meta", action="store_true", help="rebuild corpus_meta first (the replay worker's round)")
+    p_bm.set_defaults(fn=_cmd_build_mature)
+    from . import markets
+    chain_choices = list(markets.MARKETS)
+    p_mp = sub.add_parser("matched-pair", help="train a selector and a fly on exactly the same pinned corpus into a scratch folder and score both on the "
+                                               "holdout (no registry rows; run apart from the console, under nice)")
+    p_mp.add_argument("out", help="the scratch folder (a rerun resumes it)")
+    p_mp.add_argument("--last-day", required=True, help="the corpus's last day, pinned (YYYY-MM-DD)")
+    p_mp.add_argument("--chain", choices=chain_choices, default="sol", help="chain to train on (default: sol; chains are never pooled)")
+    p_mp.add_argument("--epochs", type=int, default=None, help="each fly's epoch cap (default fly_selector.EPOCHS; early stopping decides below it)")
+    p_mp.add_argument("--match-days", type=int, default=None, help="match the fly's lines on its last N training days only (default: all of them)")
+    p_mp.add_argument("--replay", action="store_true", help="also replay the blind fly's learning over the holdout days")
+    p_mp.add_argument("--no-blind-fly", action="store_true", help="skip the test fly: the report scores the selector's book alone, and the full fly's "
+                                                                   "evidence is the blind selector's holdout picks (it trades them at bootstrap)")
+    p_mp.set_defaults(fn=_cmd_matched_pair)
+    p_rc = sub.add_parser("rh-build-corpus", help="build the due Robinhood Chain corpus days (the stream starts it as a child process)")
+    p_rc.add_argument("--days", type=int, default=31, help="days at most per run (each run reads every minute's fee once)")
+    p_rc.set_defaults(fn=_cmd_rh_build_corpus)
+    p_v4 = sub.add_parser("rh-v4-backfill", help="import every Robinhood Chain v4 pool key, then backfill the live v4 pools' history (run apart from the console, under nice)")
+    p_v4.add_argument("--no-keys", action="store_true", help="skip the pool-key import")
+    p_v4.add_argument("--no-history", action="store_true", help="skip the live pools' history")
+    p_v4.set_defaults(fn=_cmd_rh_v4_backfill)
+    p_vf = sub.add_parser("rh-v4-facts", help="find the launch facts of plain v4 coins near the universe's age (the stream starts it as a child process)")
+    p_vf.add_argument("--limit", type=int, default=20)
+    p_vf.set_defaults(fn=_cmd_rh_v4_facts)
+    sub.add_parser("refetch-archive", help="download older archive hours again to keep every venue's SOL legs (run apart from the console, under nice)").set_defaults(fn=_cmd_refetch_archive)
+    se_ = sub.add_parser("selector-eval"); se_.add_argument("--chain", choices=chain_choices, default="sol"); se_.set_defaults(fn=_cmd_selector_eval)
+    ts_ = sub.add_parser("train-selector"); ts_.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    ts_.add_argument("--chain", choices=chain_choices, default=None, help="train only this chain on its own curve (default: every enabled chain independently)")
+    ts_.set_defaults(fn=_cmd_train_selector)
+    tf_ = sub.add_parser("train-fly-selector"); tf_.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    tf_.add_argument("--chain", choices=chain_choices, default=None, help="bootstrap only this chain's fly (default: every enabled chain independently)")
+    tf_.add_argument("--epochs", type=int, default=None, help="cap on full passes over the distillation rows (default: until the fit stops improving)")
+    tf_.add_argument("--device", default=None, help="auto | cpu | cuda | cuda:N | rocm | rocm:N | mps (default: DEVICE from .env, auto)")
+    tf_.set_defaults(fn=_cmd_train_fly_selector)
+    fr = sub.add_parser("fly-replay", help="bootstrap the fly once, let it learn over the corpus, judge it (the gate before it trades)")
+    fr.add_argument("--days", type=int, default=None, help="most recent days only (default: the whole corpus)")
+    fr.add_argument("--chain", choices=chain_choices, default=None, help="replay only this chain on its own curve (default: every enabled chain independently)")
+    fr.add_argument("--device", default=None, help="auto | cpu | cuda | cuda:N | rocm | rocm:N | mps (default: DEVICE from .env, auto)")
+    fr.add_argument("--start-day", type=int, default=None,
+                    help="day index of the bootstrap (the selector teaches on the days before it); default: adaptive per chain length")
+    fr.add_argument("--chains", default=None, help="comma list of chains to replay independently (e.g. rh)")
+    fr.set_defaults(fn=_cmd_fly_replay)
+    bc = sub.add_parser("backtest-corpus"); bc.add_argument("--max-tokens", type=int, default=None); bc.add_argument("--days", type=int, default=None)
+    bc.add_argument("--fees", default="0.003,0.0055"); bc.add_argument("--only", default=None); bc.add_argument("--universe", default="graduation", choices=["graduation", "mature"]); bc.set_defaults(fn=_cmd_backtest_corpus)
+    b = sub.add_parser("build-connectome"); b.add_argument("--annotations", default=None); b.set_defaults(fn=_cmd_build_connectome)
+    sub.add_parser("run").set_defaults(fn=_cmd_run)
+    s = sub.add_parser("swap-smoke"); s.add_argument("--sol", type=float, default=0.01); s.set_defaults(fn=_cmd_swap_smoke)
+    sub.add_parser("status").set_defaults(fn=_cmd_status)
+    r = sub.add_parser("reset-circuit"); r.add_argument("--kill", action="store_true"); r.set_defaults(fn=_cmd_reset_circuit)
+    sub.add_parser("pause-entries").set_defaults(fn=_cmd_pause)
+    sub.add_parser("resume-entries").set_defaults(fn=_cmd_resume)
+    u = sub.add_parser("ui", help="the operator console: hosts the workers and serves the dashboard on 127.0.0.1:PORT")
+    u.add_argument("--port", type=int, default=8501)
+    u.add_argument("--host", default=None, help="address to bind (default CONSOLE_HOST, else 127.0.0.1; the container binds 0.0.0.0)")
+    u.add_argument("--observe", action="store_true", help="serve the dashboard without hosting workers (a preview next to a running console; controls are refused)")
+    u.set_defaults(fn=_cmd_ui)
+    rp = sub.add_parser("reset-paper", help="zero the paper race books' stats (they restart from CAPITAL_SOL / RH_CAPITAL_ETH); the fly's learning is kept")
+    rp.add_argument("--chain", default="sol,rh"); rp.add_argument("--reason", default="live funds arrived"); rp.set_defaults(fn=_cmd_reset_paper)
+    rt = sub.add_parser("reset-training"); rt.add_argument("--no-archive", action="store_true"); rt.set_defaults(fn=_cmd_reset_training)
+    sub.add_parser("verify-fills").set_defaults(fn=_cmd_verify_fills)
+    rc = sub.add_parser("rpc-coherency-check", help="read-only check of candidate RPC getBalance/getTokenAccounts/simulateTransaction vs mainnet")
+    rc.add_argument("--rpc-url", default=None, help="candidate RPC URL (default: configured Solana RPC)")
+    rc.add_argument("--ref-url", default="https://api.mainnet-beta.solana.com", help="reference mainnet RPC URL")
+    rc.add_argument("--wallet", default=None, help="wallet pubkey (default: bot wallet)")
+    rc.add_argument("--max-slot-lag", type=int, default=150)
+    rc.set_defaults(fn=_cmd_rpc_coherency_check)
+    sub.add_parser("close-empty-atas").set_defaults(fn=_cmd_close_atas)
+    ar = sub.add_parser("apply-release", help="install a verified release's models (the bootstrap calls this)")
+    ar.add_argument("dir"); ar.add_argument("--bootstrap", action="store_true"); ar.set_defaults(fn=_cmd_apply_release)
+    ps = sub.add_parser("pin-selector", help="pin the selector one chain trades (or both): ID, none (that chain follows its newest deployable selector) or clear (drop that chain's own pin); no argument shows them")
+    ps.add_argument("what", nargs="?", default=None); ps.add_argument("--chain", choices=chain_choices, default=None, help="one chain (default: the pin all share)")
+    ps.set_defaults(fn=_cmd_pin_selector)
+    sub.add_parser("health", help="exit 0 when the database answers and workers run (container HEALTHCHECK)").set_defaults(fn=_cmd_health)
+    sub.add_parser("ready-for-restart", help="exit 0 when no order is in flight").set_defaults(fn=_cmd_ready)
+    mc = sub.add_parser("models", help="convert: rewrite this machine's own .joblib selectors as .skops (pickles can run code)")
+    mc.add_argument("action", choices=["convert"]); mc.set_defaults(fn=_cmd_models)
+    wk = sub.add_parser("worker"); wk.add_argument("action", choices=["start", "stop", "status"]); wk.add_argument("name", nargs="?"); wk.set_defaults(fn=_cmd_worker)
+    # ---- Kalshi prediction markets (fly_trader/kalshi) ----
+    ks = sub.add_parser("kalshi-subaccount", help="create the fly's dedicated Kalshi subaccount (writes KALSHI_SUBACCOUNT to .env) or list balances")
+    ks.add_argument("action", choices=["create", "list"]); ks.set_defaults(fn=_cmd_kalshi_subaccount)
+    kf = sub.add_parser("kalshi-fund", help="move dollars from the primary Kalshi account into the fly's subaccount"); kf.add_argument("--usd", type=float, required=True); kf.set_defaults(fn=_cmd_kalshi_fund)
+    sub.add_parser("rh-backfill", help="the Robinhood Chain index from Pons V2's deployment to the head, then live (the rh_stream worker)").set_defaults(fn=_cmd_rh_backfill)
+    sub.add_parser("rh-status", help="Robinhood Chain index cursors, row counts and stream status").set_defaults(fn=_cmd_rh_status)
+    rp = sub.add_parser("rh-probe", help="read-only check of the Robinhood Chain path: contracts, Kyber / v4 routability and gas on recent Pons graduates")
+    rp.add_argument("--sample", type=int, default=12); rp.set_defaults(fn=_cmd_rh_probe)
+    rw = sub.add_parser("rh-wallet", help="new: create the RH bot key in .env (refuses to replace one); show: its address, ETH and what live trading still needs")
+    rw.add_argument("action", choices=["new", "show"]); rw.set_defaults(fn=_cmd_rh_wallet)
+    rs = sub.add_parser("rh-smoke", help="three tiny real RH round trips (Kyber, v4 fallback, non-ETH quote) booked and reconciled to the wei")
+    rs.add_argument("--size", type=float, default=0.002); rs.add_argument("--cap", type=float, default=0.01); rs.add_argument("--yes", action="store_true")
+    rs.set_defaults(fn=_cmd_rh_smoke)
+    # ---- Elysium L2 / Montra (fly_trader/ely) ----
+    sub.add_parser("ely-stream", help="the Elysium index from Montra's deployment to the head, then live (the ely_stream worker)").set_defaults(fn=_cmd_ely_stream)
+    sub.add_parser("ely-status", help="Elysium index cursors, row counts and stream status").set_defaults(fn=_cmd_ely_status)
+    p_ec = sub.add_parser("ely-build-corpus", help="build the due Elysium corpus days (the stream starts it as a child process)")
+    p_ec.add_argument("--days", type=int, default=31); p_ec.set_defaults(fn=_cmd_ely_build_corpus)
+    p_ev4 = sub.add_parser("ely-v4-backfill", help="import Elysium plain v4 pool keys and backfill live v4 pool history")
+    p_ev4.add_argument("--no-keys", action="store_true"); p_ev4.add_argument("--no-history", action="store_true")
+    p_ev4.set_defaults(fn=_cmd_ely_v4_backfill)
+    p_evf = sub.add_parser("ely-v4-facts", help="find the launch facts of Elysium plain v4 coins near the universe's age")
+    p_evf.add_argument("--limit", type=int, default=20); p_evf.set_defaults(fn=_cmd_ely_v4_facts)
+    ew = sub.add_parser("ely-wallet", help="new: create the Elysium bot key in .env (refuses to replace one); show: its address, HYPE and live prerequisites")
+    ew.add_argument("action", choices=["new", "show"]); ew.set_defaults(fn=_cmd_ely_wallet)
+    es = sub.add_parser("ely-swap-smoke", help="tiny real Elysium round trips booked and reconciled to the wei")
+    es.add_argument("--size", type=float, default=0.02); es.add_argument("--cap", type=float, default=0.1); es.add_argument("--yes", action="store_true")
+    es.set_defaults(fn=_cmd_ely_swap_smoke)
+    ewd = sub.add_parser("ely-withdraw", help="withdraw HYPE from the Elysium bot wallet to an allowlisted address (ELY_FUNDING_ADDRESSES)")
+    ewd.add_argument("--amount", type=float, default=None); ewd.add_argument("--to", required=True); ewd.add_argument("--yes", action="store_true")
+    ewd.set_defaults(fn=_cmd_ely_withdraw)
+    sub.add_parser("kalshi-status", help="exchange status, subaccount balance, resting orders, positions, settlements").set_defaults(fn=_cmd_kalshi_status)
+    sub.add_parser("kalshi-history", help="the Kalshi corpus worker: dataset seed, settled markets, candles, trades").set_defaults(fn=_cmd_kalshi_history)
+    sub.add_parser("kalshi-build", help="build the Kalshi feature parts from the corpus").set_defaults(fn=_cmd_kalshi_build)
+    kts = sub.add_parser("kalshi-train-selector", help="fit the Kalshi strategy stack walk-forward and save it"); kts.add_argument("--days", type=int, default=None)
+    kts.add_argument("--holdout-days", type=int, default=None, help="last days withheld from every fit and scored once (default 21)")
+    kts.set_defaults(fn=_cmd_kalshi_train_selector)
+    ktf = sub.add_parser("kalshi-train-fly", help="bootstrap the Kalshi fly (optic lobes) from the deployable Kalshi selector")
+    ktf.add_argument("--days", type=int, default=None); ktf.add_argument("--epochs", type=int, default=None); ktf.add_argument("--device", default=None)
+    ktf.set_defaults(fn=_cmd_kalshi_train_fly)
+    kfr = sub.add_parser("kalshi-fly-replay", help="bootstrap the Kalshi fly once, let it learn from settlements over the corpus, judge it")
+    kfr.add_argument("--days", type=int, default=None); kfr.add_argument("--device", default=None); kfr.add_argument("--start-day", type=int, default=None)
+    kfr.set_defaults(fn=_cmd_kalshi_fly_replay)
+    sub.add_parser("kalshi-train", help="the Kalshi training pipeline worker (selector weekly, fly bootstrap when needed)").set_defaults(fn=_cmd_kalshi_train)
+    sub.add_parser("kalshi-stream", help="the Kalshi live feed worker (websocket → kalshi_minutes / kalshi_quotes)").set_defaults(fn=_cmd_kalshi_stream)
+    sub.add_parser("kalshi-run", help="the Kalshi trading engine worker (the visual fly's paper arms, live mirror behind KALSHI_LIVE_ENABLED)").set_defaults(fn=_cmd_kalshi_run)
+    sub.add_parser("kalshi-pause-entries").set_defaults(fn=_cmd_kalshi_pause)
+    sub.add_parser("kalshi-resume-entries").set_defaults(fn=_cmd_kalshi_resume)
+    kr = sub.add_parser("kalshi-reset-circuit"); kr.add_argument("--kill", action="store_true"); kr.set_defaults(fn=_cmd_kalshi_reset_circuit)
+    sub.add_parser("train-worker", help="run the training pipeline worker standalone (for fly-trader-train.service outside the console cgroup)").set_defaults(fn=_cmd_train_worker)
+    hp = sub.add_parser("hl-probe", help="measure warm WS latency across Hyperliquid + Binance/Bybit/OKX/Coinbase and clock skew")
+    hp.add_argument("--asset", default="BTC"); hp.add_argument("--seconds", type=float, default=15.0); hp.set_defaults(fn=_cmd_hl_probe)
+    hu = sub.add_parser("hl-sync-universe", help="sync Hyperliquid /info universe, fees, OI, L2 depth, and scheduleCancel probe")
+    hu.add_argument("--max-assets", type=int, default=None); hu.set_defaults(fn=_cmd_hl_sync_universe)
+    hb = sub.add_parser("hl-backfill", help="backfill real Hyperliquid fundingHistory + 1m perp OHLCV for top-N liquid perps")
+    hb.add_argument("--days", type=int, default=180); hb.add_argument("--max-assets", type=int, default=None)
+    hb.add_argument("--assets", default=None, help="comma-separated asset override")
+    hb.add_argument("--skip-existing", action="store_true", help="skip assets that already have sufficient parquet rows")
+    hb.set_defaults(fn=_cmd_hl_backfill)
+    hbm = sub.add_parser("hl-backfill-max", help="incrementally backfill max-depth Binance 4h OHLCV (+ buy/sell vol) + funding + HL overlay")
+    hbm.add_argument("--assets", default=None, help="comma-separated asset override")
+    hbm.set_defaults(fn=_cmd_hl_backfill_max)
+    ht = sub.add_parser("hl-train", help="run Hyperliquid v2 purged CPCV + PBO/DSR/SPA/bootstrap/2x-friction validation")
+    ht.add_argument("--days", type=int, default=180); ht.add_argument("--resample", default="15min")
+    ht.add_argument("--horizon-bars", type=int, default=None, help="forward hold in bars (default: 16 on 15m=4h, 8 on 1h=8h, 6 on 4h=24h)")
+    ht.add_argument("--assets", default=None, help="comma-separated asset override")
+    ht.set_defaults(fn=_cmd_hl_train)
+    hte = sub.add_parser("hl-train-ensemble", help="train & validate hl-v2-7 adapt_full3s_2x (rolling refits + dyn net-Sharpe/cash + OOD damp, 2.0x gross)")
+    hte.add_argument("--holdout-days", type=int, default=180)
+    hte.add_argument("--assets", default=None, help="comma-separated asset override")
+    hte.set_defaults(fn=_cmd_hl_train_ensemble)
+    sub.add_parser("hl-run", help="run the unified Hyperliquid v2 execution contract worker").set_defaults(fn=_cmd_hl_run)
+    sub.add_parser("hl-reconcile", help="reconcile live Hyperliquid positions, equity, and open orders").set_defaults(fn=_cmd_hl_reconcile)
+    hf = sub.add_parser("hl-flatten", help="Tier-3 emergency cancelAll + reduceOnly flatten for Hyperliquid v2")
+    hf.add_argument("--yes", action="store_true"); hf.set_defaults(fn=_cmd_hl_flatten)
+    return p
+
+
+
+def _cmd_pin_selector(args) -> None:
+    """Each chain trades its own selector (agent/selector_session.deployed): its pin, else its newest deployable one. A model
+    the console's engines run is switched within 10 minutes, mid-minute (agent/minute_engine MODEL_CHECK_S), no restart."""
+    import json as _json
+    import time as _time
+    from . import markets
+    from .agent.selector_session import chain_deployable, chain_pin, deployed, pin_key
+    from .db.connection import transaction
+    from .train import selector as sel
+    key = pin_key(args.chain)
+    all_chains = list(markets.MARKETS)
+    with transaction() as conn:
+        if args.what is not None:
+            w = args.what.strip().lower()
+            if w == "clear":
+                if args.chain is None:
+                    raise SystemExit("clear drops one chain's own pin: name it with --chain (none unpins the shared pin)")
+                conn.execute("DELETE FROM ui_settings WHERE key = %s", (key,))
+            else:
+                sid = None if w == "none" else int(w)
+                if sid is not None:
+                    m = sel.load_snapshot(sid)
+                    if m is None:
+                        raise SystemExit(f"no selector snapshot #{sid} with its file on this machine")
+                    for c in ([args.chain] if args.chain else all_chains):
+                        ok, why = chain_deployable(m, c, pinned=True)
+                        if not ok:
+                            print(f"warning: #{sid} may not trade {c} ({why}); that chain's book will refuse it")
+                val = {"id": sid, "why": "operator (fly-trader pin-selector)", "pinned_at": _time.strftime("%Y-%m-%d %H:%M")}
+                conn.execute("INSERT INTO ui_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                             (key, _json.dumps(val)))
+        for c in all_chains:
+            r = deployed(conn, c); pin = chain_pin(conn, c)
+            print(f"{c}: trades #{r['id'] if r else '—'}" + (" (pinned)" if pin is not None else " (its newest deployable selector)"))
+
+
+def _cmd_apply_release(args) -> None:
+    from pathlib import Path
+    from .ops import release
+    print(release.apply_release(Path(args.dir), bootstrap=args.bootstrap))
+
+
+def _cmd_health(args) -> None:
+    from .ops import release
+    ok, why = release.health(); print(why)
+    raise SystemExit(0 if ok else 1)
+
+
+def _cmd_models(args) -> None:
+    from .train import model_io
+    for r in model_io.convert_legacy():
+        print(f"selector #{r['id']} -> {r['path']}")
+
+
+def _cmd_ready(args) -> None:
+    from .ops import release
+    ok, why = release.ready_for_restart(); print(why)
+    raise SystemExit(0 if ok else 1)
+
+
+def _cmd_train_worker(args) -> int:
+    """Standalone training pipeline daemon for its own systemd cgroup (never shares fly-trader.service's MemoryMax)."""
+    import os
+    import signal
+    import threading
+    from .db.connection import transaction
+    from .logging_setup import setup
+    from .train import pipeline
+
+    setup("train")
+    stop_event = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda _s, _f: stop_event.set())
+
+    cmd = [sys.executable, "-m", "fly_trader", "train-worker"]
+    row_id = None
+    code = 0
+    try:
+        with transaction() as conn:
+            row = conn.execute(
+                "INSERT INTO processes (name, pid, cmd, log_path, started_by) VALUES ('train', %s, %s, 'logs/train.log', 'systemd') RETURNING id",
+                (os.getpid(), cmd),
+            ).fetchone()
+            row_id = int(row["id"])
+        pipeline.main(stop_event=stop_event)
+    except Exception:
+        code = 1
+        raise
+    finally:
+        if row_id is not None:
+            try:
+                with transaction() as conn:
+                    conn.execute("UPDATE processes SET stopped_at = now(), exit_code = %s WHERE id = %s", (code, row_id))
+            except Exception:
+                pass
+    return code
+
+
+def _cmd_hl_probe(args) -> None:
+    import json as _json
+    from .hl.venue import measure_ws_latency
+    print(_json.dumps(measure_ws_latency(asset=args.asset, duration_s=args.seconds), indent=2))
+
+
+def _cmd_hl_sync_universe(args) -> None:
+    import json as _json
+    from .db.connection import transaction
+    from .hl.venue import persist_universe, sync_venue_state
+    st = sync_venue_state(max_assets=args.max_assets, fetch_l2=True)
+    with transaction() as conn:
+        n = persist_universe(conn, st)
+    print(_json.dumps({
+        "synced": n, "eligible": st.eligible_assets,
+        "maker_fee_bps": round(st.account.maker_fee * 1e4, 2),
+        "taker_fee_bps": round(st.account.taker_fee * 1e4, 2),
+        "schedule_cancel_supported": st.schedule_cancel_supported,
+        "schedule_cancel_reason": st.schedule_cancel_reason,
+    }, indent=2))
+
+
+def _cmd_hl_backfill(args) -> None:
+    import json as _json
+    from .hl.recorder import backfill_universe
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(backfill_universe(days=args.days, max_assets=args.max_assets, assets=assets, skip_existing=args.skip_existing), indent=2))
+
+
+def _cmd_hl_backfill_max(args) -> None:
+    import json as _json
+    from .hl.recorder import backfill_max_4h
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(backfill_max_4h(assets=assets), indent=2))
+
+
+def _cmd_hl_train(args) -> None:
+    import json as _json
+    from .hl.alpha import train_and_validate
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(train_and_validate(days=args.days, resample_rule=args.resample, horizon_bars=args.horizon_bars, assets=assets), indent=2, default=str))
+
+
+def _cmd_hl_train_ensemble(args) -> None:
+    import json as _json
+    from .hl.ensemble import train_and_validate_ensemble
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()] if args.assets else None
+    print(_json.dumps(train_and_validate_ensemble(assets=assets, holdout_days=args.holdout_days), indent=2, default=str))
+
+
+def _cmd_hl_run(args) -> None:
+    from .hl import engine
+    engine.main()
+
+
+def _cmd_hl_reconcile(args) -> None:
+    import json as _json
+    from .hl.reconciler import reconcile_live_account
+    from .hl.venue import sync_venue_state
+    print(_json.dumps(reconcile_live_account(sync_venue_state(fetch_l2=False)), indent=2))
+
+
+def _cmd_hl_flatten(args) -> None:
+    import json as _json
+    import math as _math
+    from .agent import rails
+    from .db.connection import transaction
+    from .hl.engine import HyperliquidV2Engine
+    from .hl.venue import sync_venue_state
+    if not args.yes:
+        raise SystemExit("Refusing to flatten without --yes")
+    with transaction() as conn:
+        rails.pause_entries(conn, "CLI hl-flatten", circuit_id=rails.HYPERLIQUID_CIRCUIT)
+    eng = HyperliquidV2Engine()
+    eng.state = sync_venue_state(fetch_l2=False)
+    with transaction() as conn:
+        eng.restore(conn)
+    mids = {a: s.mid_px for a, s in eng.state.assets.items() if _math.isfinite(s.mid_px) and s.mid_px > 0}
+    print(_json.dumps({"book": eng.book, "flattened": eng.flatten_all(mids, reason="cli_flatten")}))
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    rc = args.fn(args)
+    return rc if isinstance(rc, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

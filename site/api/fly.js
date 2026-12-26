@@ -1,0 +1,1 @@
+import {rpc} from './_db.js';export default (q,s)=>{const id=Number(q.query.id);if(!Number.isInteger(id)||id<1||id>99)return s.status(400).json({error:'no such fly'});return rpc('fly_detail',{fly_id:id},s,20)};
