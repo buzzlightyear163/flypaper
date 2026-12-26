@@ -9,7 +9,7 @@ concurrency: {group: server-check, cancel-in-progress: true}
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - name: Keyless settings
@@ -23,9 +23,16 @@ jobs:
         working-directory: bot
         run: |
           docker compose up -d
-          for i in $(seq 1 25); do sleep 60; docker compose ps --format '{{.Name}} {{.Status}}'; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'; done
+          q() { docker compose exec -T db psql -U fly -d fly_trader -Atc "$1"; }
+          # the last archive hour appears an hour or two late, so the flies' first minute can take a while; then watch 30 minutes of trading
+          seen=0
+          for i in $(seq 1 42); do
+            sleep 300; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
+            n=$(q "select count(*) from decisions"); echo "decisions $n"; if [ "$n" -gt 0 ]; then seen=$((seen+1)); fi; if [ $seen -ge 6 ]; then break; fi
+          done
           docker compose logs --no-color --tail 250 arena
-          docker compose exec -T db psql -U fly -d fly_trader -c "select kind, count(*), max(ts) from decisions group by 1" -c "\dt"
+          docker compose exec -T db psql -U fly -d fly_trader -c "select kind, count(*), max(ts) from decisions group by 1" -c "select count(*) from positions" -c "select ts, level, message from events order by ts desc limit 30"
+          test "$(q 'select count(*) from decisions')" -gt 0
           test "$(docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q arena)")" = 0
       - name: Logs if it failed
         if: failure()
