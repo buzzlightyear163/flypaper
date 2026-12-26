@@ -1,0 +1,33 @@
+# Builds the bot exactly as the server does and lets the flies run on the real market for a while. No wallet, no keys, paper only.
+name: server check
+on:
+  workflow_dispatch:
+  push:
+    paths: ["bot/**", ".github/workflows/server-check.yml"]
+permissions: {contents: read}
+concurrency: {group: server-check, cancel-in-progress: true}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keyless settings
+        run: |
+          printf 'HELIUS_API_KEY=\nJUPITER_API_KEY=\nBOT_PRIVATE_KEY=\nARENA_URL=\nARENA_TOKEN=\n' | sudo tee /etc/flypaper.env >/dev/null
+          printf 'services: {arena: {environment: {LIVE_ENABLED: "0"}}}\n' > bot/docker-compose.override.yml
+      - name: Build
+        working-directory: bot
+        run: docker compose build --progress plain
+      - name: Run the arena
+        working-directory: bot
+        run: |
+          docker compose up -d
+          for i in $(seq 1 25); do sleep 60; docker compose ps --format '{{.Name}} {{.Status}}'; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'; done
+          docker compose logs --no-color --tail 250 arena
+          docker compose exec -T db psql -U fly -d fly_trader -c "select kind, count(*), max(ts) from decisions group by 1" -c "\dt"
+          test "$(docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q arena)")" = 0
+      - name: Logs if it failed
+        if: failure()
+        working-directory: bot
+        run: docker compose logs --no-color --tail 400
