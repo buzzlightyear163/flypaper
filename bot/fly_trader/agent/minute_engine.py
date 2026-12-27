@@ -62,6 +62,7 @@ from ..train.selector import creator_heavy, in_universe
 from . import live_first, regime
 
 log = logging.getLogger(__name__)
+HISTORY_EVERY_MIN = 10        # FLYPAPER: how densely the arena scores the warm-up day
 WARMUP_MIN = 1440            # training warms each day on the previous day's candles
 V4_WARM_H = 3.0              # a plain v4 memecoin trades only once the engine has fed it this long (the longest feature window):
                              # it goes live mid-session without the history before (rh/v4_universe.go_live)
@@ -441,15 +442,20 @@ class MinuteEngine:
     def warm_up(self, m1_epoch: float, minutes: int = WARMUP_MIN) -> int:
         """Feed the last ``minutes`` closed minutes through the feature states (and the books' bars) without trading."""
         n = 0
+        wants = [b for b in self.my_books() if getattr(b, "wants_history", lambda: False)()]; hist: list = []   # FLYPAPER: the arena scores the past day
         with transaction() as conn:
             for k in range(minutes, 0, -1):
                 t1 = m1_epoch - 60 * k
                 agg = self._aggregate(conn, datetime.fromtimestamp(t1 - 60, timezone.utc), datetime.fromtimestamp(t1, timezone.utc))
-                bars = {}
+                bars = {}; row: list = []
                 self.market.add(t1, sum(float(a["buy"]) + float(a["sell"]) for a in agg.values()))
                 for mint, a in agg.items():
                     _x, info = self._features(conn, mint, a, t1); n += 1
                     bars[mint] = (t1 - 60.0, info["open"], info["price"], info["ec"])
+                    if wants and k % HISTORY_EVERY_MIN == 0 and self.eligible(info) and in_universe(_x[None], X_COLS, chain=self.spec.chain, farm_flag=np.array([bool(info.get("farm_flag"))]))[0]:
+                        row.append((mint, _x))
+                if row:
+                    hist.append((t1, [m for m, _ in row], np.stack([x for _, x in row])))
                 for b in self.my_books():
                     b.on_bars(t1 - 60.0, bars)
             if self.quiet is not None:
@@ -459,6 +465,8 @@ class MinuteEngine:
             for rot in self.rotators.values():
                 rot.refresh(conn, m1_epoch)
             self._refresh_refused(conn, m1_epoch)
+        for b in wants:
+            b.read_history(hist)
         log.info("warm-up: %d token-minutes over the last %d minutes (%d tokens)", n, minutes, len(self.states))
         return n
 

@@ -19,6 +19,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -139,6 +140,23 @@ class ArenaBook:
 
     def on_bars(self, t_start: float, bars: dict) -> None:
         pass
+
+    def wants_history(self) -> bool:
+        return any(not f.seen for f in self.flies)
+
+    def read_history(self, hist: list) -> None:
+        """A new fly scores the day before it opened (``hist``: end of minute, coins, features), so its buy line knows what a
+        day looks like from its first minute. Nothing is bought and nothing is learned."""
+        new = [f for f in self.flies if not f.seen]; t0 = datetime.now(timezone.utc)
+        for a in range(0, len(hist), 12):
+            part = hist[a:a + 12]; ctx = SimpleNamespace(X=np.concatenate([x for _, _, x in part]), mints=[m for _, ms, _ in part for m in ms])
+            sc = self._score(ctx)
+            for f in new:
+                V = self._read(ctx, f, sc)[0]; i = 0
+                for t, ms, _ in part:
+                    f.observe(t, ms, V[i:i + len(ms)]); i += len(ms)
+        self.dirty = True
+        record_event("info", "arena", f"{len(new)} flies read the past day: {sum(len(m) for _, m, _ in hist)} coin-minutes in {(datetime.now(timezone.utc) - t0).total_seconds():.0f} s")
 
     def open_mints(self, conn) -> set[str]:
         rows = conn.execute("SELECT DISTINCT mint FROM positions WHERE status = 'open' AND (book = 'live' OR book LIKE 'paper_fly_%%')").fetchall()

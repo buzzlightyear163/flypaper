@@ -24,14 +24,14 @@ jobs:
         run: |
           docker compose up -d
           q() { docker compose exec -T db psql -U fly -d fly_trader -Atc "$1"; }
-          # the last archive hour appears an hour or two late, so the flies' first minute can take a while; then watch 30 minutes of trading
+          # the last archive hour appears an hour or two late, so the flies' first minute can take a while; then watch 90 minutes of trading
           seen=0
           for i in $(seq 1 42); do
             sleep 300; docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
-            n=$(q "select count(*) from decisions"); echo "decisions $n"; if [ "$n" -gt 0 ]; then seen=$((seen+1)); fi; if [ $seen -ge 6 ]; then break; fi
+            n=$(q "select count(*) from decisions"); echo "decisions $n"; if [ "$n" -gt 0 ]; then seen=$((seen+1)); fi; if [ $seen -ge 18 ]; then break; fi
           done
           docker compose logs --no-color --tail 250 arena
-          docker compose exec -T db psql -U fly -d fly_trader -c "select kind, count(*), max(ts) from decisions group by 1" -c "select count(*) from positions" -c "select ts, level, message from events order by ts desc limit 30"
+          docker compose exec -T db psql -U fly -d fly_trader -c "select kind, count(*), max(ts) from decisions group by 1" -c "select book, count(*), count(closed_at) as closed from positions group by 1 order by 1" -c "select ts, level, message from events order by ts desc limit 30"
           test "$(q 'select count(*) from decisions')" -gt 0
           test "$(docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q arena)")" = 0
       - name: Logs if it failed
